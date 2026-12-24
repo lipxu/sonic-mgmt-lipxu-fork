@@ -140,6 +140,9 @@ def test_incorrect_size_is_rejected(buffer_namespace, default_shp_enabled, ratio
     ("ingress_lossless_profile", None),
     ("pg_lossless_100000_10m_mtu9100_profile", None),
     ("pg_lossless_100000_10m_th2_profile", None),
+    ("backup_pg_lossless_100000_10m_8lane_profile", None),
+    ("BUFFER_PROFILE_TABLE:backup_pg_lossless_100000_10m_8lane_profile", None),
+    ("pg_lossless_100000_10m_8lane_profile_backup", None),
 ])
 def test_lossless_profile_pattern_matches_8lane_variants(buffer_namespace, name, groups):
     """Recognize 8-lane variants without changing the speed and cable capture groups."""
@@ -186,6 +189,15 @@ def test_shp_rejects_incorrect_8lane_profile(buffer_namespace, shp_enabled, size
     dut.hashes["BUFFER_PROFILE_TABLE:ingress_lossless_profile"] = {}
     with pytest.raises(AssertionError):
         buffer_namespace["check_buffer_profiles_for_shp"](dut, shp_enabled=shp_enabled)
+
+
+def test_shp_ignores_static_profile_with_8lane_substring(buffer_namespace):
+    """A static profile whose name only contains a dynamic 8-lane name must not fail the SHP check."""
+    profile = {"xon": "100", "xoff": "1", "size": "100", "dynamic_th": "3"}
+    dut = Dut("0", "0", profile, "pg_lossless_100000_10m_8lane_profile")
+    dut.hashes["BUFFER_PROFILE_TABLE:backup_pg_lossless_100000_10m_8lane_profile"] = {
+        "xon": "100", "xoff": "1", "size": "101"}
+    buffer_namespace["check_buffer_profiles_for_shp"](dut, shp_enabled=True)
 
 
 class ConfigurableDut(Dut):
