@@ -142,7 +142,8 @@ ASIC_ENUM_FIXTURES = frozenset({
     "enum_rand_one_frontend_asic_index",
 })
 
-pytest_plugins = ('tests.common.plugins.nasa_debug',
+pytest_plugins = ('tests.smartrun.plugin',
+                  'tests.common.plugins.nasa_debug',
                   'tests.common.plugins.ptfadapter',
                   'tests.common.plugins.ansible_fixtures',
                   'tests.common.plugins.dut_monitor',

@@ -1,0 +1,23 @@
+{
+  "project": "mssonic/build",
+  "build": 1314113,
+  "artifact": "sonic-buildimage.vs",
+  "image_path": "/target/sonic-vs.img.gz",
+  "image_sha256": "ccdf6d1a66fcc27903af09b175ed758aada736389638d27c0b3ef47aa65d6ed1",
+  "sonic_buildimage_commit": "e57ef82b51250b40d691758a9b1ff44d2591b347",
+  "branch": "master",
+  "platform": "vs",
+  "kernel": "6.12.94+deb13-sonic-amd64",
+  "architecture": "amd64",
+  "dut_files": [
+    "addresses.bin.gz",
+    "targets.json",
+    "smartrun.ko",
+    "python-keep.txt"
+  ],
+  "offline_files": [
+    "labels.pkl.gz",
+    "tree.json.gz",
+    "blob_ids.json.gz"
+  ]
+}
