@@ -20,7 +20,7 @@ PROFILE_OID = "ASIC_STATE:SAI_OBJECT_TYPE_BUFFER_PROFILE:oid:0x1"
 POOL_OID = "oid:0x2"
 
 
-def _assert(condition, message):
+def _assert(condition, message=None):
     assert condition, message
 
 
@@ -29,10 +29,16 @@ def buffer_namespace():
     tree = ast.parse(MODULE_PATH.read_text())
     names = {
         "_compose_dict_from_cli", "calculate_headroom_data",
-        "mellanox_calculate_headroom_data", "check_buffer_profile_details",
+        "mellanox_calculate_headroom_data", "check_buffer_profile_details", "check_buffer_profiles_for_shp",
         "_restore_shared_headroom_pool_config", "test_shared_headroom_pool_configure",
     }
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    nodes = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            nodes.append(node)
+        elif isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "LOSSLESS_PROFILE_PATTERN" for target in node.targets):
+            nodes.append(node)
     namespace = {
         "logging": logging,
         "math": math,
@@ -50,22 +56,21 @@ def buffer_namespace():
         "MAC_PHY_DELAY": 1024,
         "LOSSLESS_MTU": 1024,
         "SMALL_PACKET_PERCENTAGE": 50,
-        "LOSSLESS_PROFILE_PATTERN": r"pg_lossless_([1-9][0-9]*000)_([1-9][0-9]*m)_profile",
     }
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(MODULE_PATH), "exec"), namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE_PATH), "exec"), namespace)
     return namespace
 
 
 class Dut:
     facts = {"platform": "x86_64-mlnx_msn4700-r0"}
 
-    def __init__(self, ratio, shp_size, profile):
+    def __init__(self, ratio, shp_size, profile, profile_name=PROFILE_NAME):
         self.hashes = {
             "PORT|Ethernet0": {"speed": "100000", "mtu": "9100", "lanes": "0,1,2,3"},
             "CABLE_LENGTH|AZURE": {"Ethernet0": "10m"},
             "DEFAULT_LOSSLESS_BUFFER_PARAMETER|AZURE": {"over_subscribe_ratio": ratio},
             "BUFFER_POOL|ingress_lossless_pool": {"xoff": shp_size},
-            "BUFFER_PROFILE_TABLE:" + PROFILE_NAME: profile,
+            "BUFFER_PROFILE_TABLE:" + profile_name: profile,
             PROFILE_OID: {
                 "SAI_BUFFER_PROFILE_ATTR_XON_TH": profile["xon"],
                 "SAI_BUFFER_PROFILE_ATTR_XOFF_TH": profile["xoff"],
@@ -82,11 +87,14 @@ class Dut:
             args = args[2:]
         operation, key = args[:2]
         if operation == "keys":
-            value = {
-                "DEFAULT_LOSSLESS_BUFFER_PARAMETER*": "DEFAULT_LOSSLESS_BUFFER_PARAMETER|AZURE\n",
-                "*CABLE_LENGTH*": "CABLE_LENGTH|AZURE",
-                "ASIC_STATE:SAI_OBJECT_TYPE_BUFFER_PROFILE*": PROFILE_OID,
-            }[key]
+            if key == "BUFFER_PROFILE_TABLE:*":
+                value = "\n".join(name for name in self.hashes if name.startswith("BUFFER_PROFILE_TABLE:"))
+            else:
+                value = {
+                    "DEFAULT_LOSSLESS_BUFFER_PARAMETER*": "DEFAULT_LOSSLESS_BUFFER_PARAMETER|AZURE\n",
+                    "*CABLE_LENGTH*": "CABLE_LENGTH|AZURE",
+                    "ASIC_STATE:SAI_OBJECT_TYPE_BUFFER_PROFILE*": PROFILE_OID,
+                }[key]
         elif operation == "hgetall":
             value = "\n".join(item for pair in self.hashes[key].items() for item in pair)
         else:
@@ -121,6 +129,63 @@ def test_incorrect_size_is_rejected(buffer_namespace, default_shp_enabled, ratio
         True, {"xon": 38912, "xoff": xoff, "size": size})
     with pytest.raises(AssertionError, match="doesn't match the std profile"):
         buffer_namespace["check_buffer_profile_details"](dut, set(), PROFILE_NAME, None, None, "Ethernet0")
+
+
+@pytest.mark.parametrize("name,groups", [
+    (PROFILE_NAME, ("100000", "10m")),
+    ("pg_lossless_100000_10m_8lane_profile", ("100000", "10m")),
+    ("BUFFER_PROFILE_TABLE:pg_lossless_400000_5m_8lane_profile", ("400000", "5m")),
+    ("pg_lossless_100000_10m_mtu9100_8lane_profile", ("100000", "10m")),
+    ("pg_lossless_100000_10m_th2_8lane_profile", ("100000", "10m")),
+    ("ingress_lossless_profile", None),
+    ("pg_lossless_100000_10m_mtu9100_profile", None),
+    ("pg_lossless_100000_10m_th2_profile", None),
+])
+def test_lossless_profile_pattern_matches_8lane_variants(buffer_namespace, name, groups):
+    """Recognize 8-lane variants without changing the speed and cable capture groups."""
+    match = re.search(buffer_namespace["LOSSLESS_PROFILE_PATTERN"], name)
+    assert (match.groups() if match else None) == groups
+
+
+@pytest.mark.parametrize("default_shp_enabled", [False, True])
+@pytest.mark.parametrize("ratio,xoff", [("0", 49152), ("2", 47104)])
+def test_incorrect_size_is_rejected_for_8lane_profile(buffer_namespace, default_shp_enabled, ratio, xoff):
+    """Reject an incorrect 8-lane APPL_DB size even when ASIC_DB mirrors it."""
+    size = 88064 if ratio == "0" else 38912
+    profile_name = "pg_lossless_100000_10m_8lane_profile"
+    profile = {"xon": "38912", "xoff": str(xoff), "size": str(size + 1024), "dynamic_th": "3"}
+    dut = Dut(ratio, "0", profile, profile_name)
+    dut.hashes["PORT|Ethernet0"]["lanes"] = "0,1,2,3,4,5,6,7"
+    buffer_namespace["DEFAULT_SHARED_HEADROOM_POOL_ENABLED"] = default_shp_enabled
+    buffer_namespace["calculate_headroom_data"] = Mock(return_value=(
+        True, {"xon": 38912, "xoff": xoff, "size": size}))
+    with pytest.raises(AssertionError, match="doesn't match the std profile"):
+        buffer_namespace["check_buffer_profile_details"](dut, set(), profile_name, None, None, "Ethernet0")
+    buffer_namespace["calculate_headroom_data"].assert_called_once_with(dut, "Ethernet0")
+
+
+def test_uncalculable_8lane_profile_skips_headroom_check(buffer_namespace):
+    """Skip the check without failing when headroom cannot be calculated for an 8-lane profile."""
+    profile_name = "pg_lossless_100000_10m_8lane_profile"
+    profile = {"xon": "38912", "xoff": "49152", "size": "88064", "dynamic_th": "3"}
+    dut = Dut("0", "0", profile, profile_name)
+    dut.hashes["PORT|Ethernet0"]["lanes"] = "0,1,2,3,4,5,6,7"
+    buffer_namespace["DEFAULT_SHARED_HEADROOM_POOL_ENABLED"] = False
+    # Mirror the calculator's (False, None) return when the port MTU is unavailable.
+    buffer_namespace["calculate_headroom_data"] = Mock(return_value=(False, None))
+    assert buffer_namespace["check_buffer_profile_details"](
+        dut, set(), profile_name, None, None, "Ethernet0") == (PROFILE_OID, POOL_OID)
+
+
+@pytest.mark.parametrize("shp_enabled,size", [(False, "100"), (True, "101")])
+def test_shp_rejects_incorrect_8lane_profile(buffer_namespace, shp_enabled, size):
+    """Do not silently skip a bad 8-lane profile when checking all profiles."""
+    profile_name = "pg_lossless_100000_10m_8lane_profile"
+    profile = {"xon": "100", "xoff": "1", "size": size, "dynamic_th": "3"}
+    dut = Dut("0", "0", profile, profile_name)
+    dut.hashes["BUFFER_PROFILE_TABLE:ingress_lossless_profile"] = {}
+    with pytest.raises(AssertionError):
+        buffer_namespace["check_buffer_profiles_for_shp"](dut, shp_enabled=shp_enabled)
 
 
 class ConfigurableDut(Dut):

@@ -24,7 +24,7 @@ pytestmark = [
 ]
 
 profile_format = 'pg_lossless_{}_{}_profile'
-LOSSLESS_PROFILE_PATTERN = 'pg_lossless_([1-9][0-9]*000)_([1-9][0-9]*m)_profile'
+LOSSLESS_PROFILE_PATTERN = 'pg_lossless_([1-9][0-9]*000)_([1-9][0-9]*m)_(?:(?:(?:mtu|th)[0-9]+_)?8lane_)?profile'
 
 DEFAULT_CABLE_LENGTH_LIST = None
 DEFAULT_LOSSLESS_HEADROOM_DATA = None
@@ -849,7 +849,7 @@ def check_buffer_profile_details(duthost, initial_profiles, profile_name, profil
             else:
                 logging.info(
                     "Skip headroom checking because headroom information is not able to be calculated for speed {}"
-                    .format(speed))
+                    .format(m.group(1)))
 
     profiles_in_asicdb = set(duthost.shell(
         'redis-cli -n 1 keys "ASIC_STATE:SAI_OBJECT_TYPE_BUFFER_PROFILE*"')['stdout'].split('\n'))
