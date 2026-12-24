@@ -25,8 +25,8 @@ pytestmark = [
 
 profile_format = 'pg_lossless_{}_{}_profile'
 LOSSLESS_PROFILE_PATTERN = (
-    # An 8-lane name must be the whole profile name, optionally after the "BUFFER_PROFILE_TABLE:" key prefix
-    r'(?:(?<![^:])|(?!pg_lossless_[0-9]+_[0-9]+m_(?:(?:mtu|th)[0-9]+_)?8lane_profile$))'
+    # An 8-lane name must be the whole string, optionally after exactly the "BUFFER_PROFILE_TABLE:" key prefix
+    r'(?:^|(?<=^BUFFER_PROFILE_TABLE:)|(?!pg_lossless_[0-9]+_[0-9]+m_(?:(?:mtu|th)[0-9]+_)?8lane_profile$))'
     r'pg_lossless_([1-9][0-9]*000)_([1-9][0-9]*m)_(?:profile|(?:(?:mtu|th)[0-9]+_)?8lane_profile$)'
 )
 
