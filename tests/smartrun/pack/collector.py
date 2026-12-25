@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Record which SONiC code runs on a DUT, split by test phase.
 
-C, C++, Go and Rust: one-shot user-space probes, set by the smartrun kernel module.
+C, C++, Go and Rust: one-shot breakpoints, set by the smartrun kernel module.
 Python: smartrun_pytrace.py, loaded through a .pth file.
 Scripts and data files: exec and open events from tracefs.
+Shell functions: a tracefs probe in bash. Scripts that run with dash (#!/bin/sh) only count as a whole file.
+CONFIG_DB: the tables that are written, from the notifications that redis sends for every change.
 
 Usage (as root):
   collector.py install          put the Python tracer on the host and in containers
@@ -22,6 +24,7 @@ from bisect import bisect_right
 from collections import defaultdict
 import gzip
 import json
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -71,6 +74,12 @@ WantedBy=docker.service
 DEVICE = "/dev/smartrun"
 REQUEST_ADD, REQUEST_MARK, REQUEST_CLEAR = 1, 2, 3
 PLACE = struct.Struct("<QIi")
+SECTION, SYMBOL, DYNAMIC_SYMBOLS = struct.Struct("<IIQQQQIIQQ"), struct.Struct("<IBBHQQ"), 11
+
+# bash looks up the definition of a function each time it runs it: struct function_def in its command.h.
+SHELL, SHELL_LOOKUP = "/usr/bin/bash", "find_function_def"
+SHELL_FIELDS = "found=$retval:x64 name=+0(+0(+8($retval))):string file=+0(+24($retval)):string"
+CONFIG_CHANNEL = "__keyspace@4__:"  # CONFIG_DB is number 4 in database_config.json.
 
 
 def elf_info(path: str) -> tuple[str, list[tuple[int, int, int]]]:
@@ -101,6 +110,27 @@ def elf_info(path: str) -> tuple[str, list[tuple[int, int, int]]]:
         return build_id, segments
 
 
+def symbol_offset(path: str, name: str) -> int:
+    """Return the place of an exported function in an ELF file."""
+    _, segments = elf_info(path)
+    with open(path, "rb") as stream:
+        header = stream.read(64)
+        table, = struct.unpack_from("<Q", header, 40)
+        size, count = struct.unpack_from("<HH", header, 58)
+        stream.seek(table)
+        sections = [SECTION.unpack(stream.read(size)[:SECTION.size]) for _ in range(count)]
+        symbols = next(section for section in sections if section[1] == DYNAMIC_SYMBOLS)
+        stream.seek(symbols[4])
+        data = stream.read(symbols[5])
+        names = sections[symbols[6]]
+        stream.seek(names[4])
+        strings = stream.read(names[5])
+    for at, _, _, section, address, _ in SYMBOL.iter_unpack(data):
+        if section and strings[at:at + len(name) + 1] == name.encode() + b"\0":
+            return next(address - start + offset for start, offset, length in segments if start <= address < start + length)
+    raise ValueError(f"{name} is not exported")
+
+
 def docker(*arguments: str) -> str:
     return subprocess.run(["docker", *arguments], check=True, capture_output=True, text=True).stdout
 
@@ -124,6 +154,16 @@ class Files:
             data = item["GraphDriver"]["Data"]
             self.layers[item["Id"]] = [data["UpperDir"], *filter(None, data.get("LowerDir", "").split(":"))]
 
+    def find_all(self, path: str) -> list[str]:
+        """Return every different file that the host and the images have under this path."""
+        found = {}
+        for image in ("", *self.layers):
+            real = self.find(image, path)
+            if real:
+                status = os.stat(real)
+                found.setdefault((status.st_dev, status.st_ino), real)
+        return list(found.values())
+
     def find(self, image: str, path: str) -> str | None:
         if not image:
             return path if os.path.isfile(path) else None
@@ -140,6 +180,7 @@ class Probes:
         self.addresses = memoryview(data).cast("Q")
         self.count = len(self.addresses)
         self.report: list[dict] = []
+        self.skipped: dict[range, set[int]] = {}  # all indexes of a target -> the ones without a breakpoint
         subprocess.run(["rmmod", "smartrun"], capture_output=True)
         subprocess.run(["insmod", str(HERE / "smartrun.ko"), f"size={self.count}"], check=True)
         self.device = os.open(DEVICE, os.O_RDWR)
@@ -175,12 +216,20 @@ class Probes:
             self.report.append(entry)
 
     def attach(self, path: str, target: dict, segments: list[tuple[int, int, int]], entry: dict) -> None:
+        # The kernel copies the page of its own probe in bash and does not know our breakpoints in there. The few
+        # functions on that page, such as find_variable, run in every script, so hits() adds them when bash ran.
+        taken = symbol_offset(path, SHELL_LOOKUP) // mmap.PAGESIZE if path.endswith(SHELL) else None
         places = bytearray()
-        for index in range(target["first"], target["first"] + target["count"]):
+        indexes = range(target["first"], target["first"] + target["count"])
+        for index in indexes:
             address = self.addresses[index]
             for start, offset, length in segments:
                 if start <= address < start + length:
-                    places += PLACE.pack(address - start + offset, index, 0)
+                    place = address - start + offset
+                    if place // mmap.PAGESIZE == taken:
+                        self.skipped.setdefault(indexes, set()).add(index)
+                    else:
+                        places += PLACE.pack(place, index, 0)
                     break
             else:
                 entry["failed"] += 1
@@ -203,7 +252,12 @@ class Probes:
         data = bytearray()
         while len(data) < size:
             data += os.pread(self.device, size - len(data), len(data))
-        return [[index, when - 1] for index, when in enumerate(memoryview(data).cast("I")) if when]
+        hits = [[index, when - 1] for index, when in enumerate(memoryview(data).cast("I")) if when]
+        for target, skipped in self.skipped.items():
+            first = min((when for index, when in hits if index in target), default=None)
+            if first is not None:
+                hits += [[index, first] for index in sorted(skipped)]
+        return hits
 
     def mark(self) -> None:
         self.request(REQUEST_MARK)
@@ -213,8 +267,8 @@ class Probes:
         subprocess.run(["rmmod", "smartrun"], check=True)
 
 
-class FileEvents(threading.Thread):
-    """Read exec and open events from a private tracefs instance."""
+class Events(threading.Thread):
+    """Read exec and open events and shell functions from a private tracefs instance; ConfigWrites adds its tables."""
 
     IGNORE = ("/proc", "/sys", "/dev", "/run/", "/lib/", "/lib64/", "/usr/lib/x86_64", "/tmp/",
               "/etc/ld.so", "/usr/lib/locale", "/usr/share/zoneinfo", "/usr/lib/python3", "/smartrun",
@@ -227,22 +281,39 @@ class FileEvents(threading.Thread):
         self.seen: list[tuple[float, str, str, str]] = []
         self.dropped = 0
         self.rebooting = False
+        self.enabled = ["sched/sched_process_exec"]
+
+    @staticmethod
+    def define(file: str, text: str) -> None:
+        events = os.open(TRACEFS / file, os.O_WRONLY | os.O_APPEND)  # Python's append mode seeks first, which fails here.
+        try:
+            os.write(events, text.encode() + b"\n")
+        finally:
+            os.close(events)
+
+    def add_probe(self, name: str, file: str, text: str, wanted: str) -> None:
+        folder = self.root / "events/smartrun" / name
+        if not folder.exists():  # It exists when systemd started this process again.
+            self.define(file, text)
+        (folder / "filter").write_text(wanted)
+        self.enabled.append(f"smartrun/{name}")
 
     def setup(self) -> None:
         self.root.mkdir(exist_ok=True)
-        # Python's append mode seeks to the end first, which this file rejects.
-        if not (self.root / "events/smartrun/open").exists():
-            events = os.open(TRACEFS / "kprobe_events", os.O_WRONLY | os.O_APPEND)
-            try:
-                os.write(events, b"p:smartrun/open do_sys_openat2 file=+0($arg2):ustring\n")
-            finally:
-                os.close(events)
         (self.root / "trace_clock").write_text("mono")
         (self.root / "buffer_size_kb").write_text("4096")
-        (self.root / "events/smartrun/open/filter").write_text(
-            'file ~ "/*" && !(file ~ "/proc*") && !(file ~ "/sys*") && !(file ~ "/dev*")')
-        (self.root / "events/smartrun/open/enable").write_text("1")
-        (self.root / "events/sched/sched_process_exec/enable").write_text("1")
+        self.add_probe("open", "kprobe_events", "p:smartrun/open do_sys_openat2 file=+0($arg2):ustring",
+                       'file ~ "/*" && !(file ~ "/proc*") && !(file ~ "/sys*") && !(file ~ "/dev*")')
+        for number, path in enumerate(Files().find_all(SHELL)):
+            try:
+                self.add_probe(f"function{number}", "uprobe_events",
+                               f"r:smartrun/function{number} {path}:{symbol_offset(path, SHELL_LOOKUP):#x} {SHELL_FIELDS}",
+                               "found != 0")
+                print("shell functions:", path, flush=True)
+            except (OSError, ValueError, StopIteration) as error:
+                print("no shell functions:", path, error, flush=True)
+        for name in self.enabled:
+            (self.root / "events" / name / "enable").write_text("1")
 
     def run(self) -> None:
         with (self.root / "trace_pipe").open(encoding="utf-8", errors="replace") as stream:
@@ -262,11 +333,17 @@ class FileEvents(threading.Thread):
         process = line[:16].strip()
         if text.startswith("sched_process_exec:"):
             kind, name = "exec", text.partition("filename=")[2].rpartition(" pid=")[0]
+        elif text.startswith("function"):
+            function, _, file = text.partition(' name="')[2].rpartition('"')[0].partition('" file="')
+            kind, name = "function", f"{file}:{function}" if file.startswith("/") else ""
         else:
             kind, name = "open", text.partition('file="')[2].rpartition('"')[0]
         if not name or (kind == "open" and (name.startswith(self.IGNORE) or name.endswith((".pyc", ".so")))):
             return
-        key = (kind, process, name)
+        self.add(when, kind, process, name)
+
+    def add(self, when: float, *key: str) -> None:
+        kind, _, name = key
         if when - self.events.get(key, -9.0) < 0.5:
             return
         self.events[key] = when
@@ -281,8 +358,40 @@ class FileEvents(threading.Thread):
         return events
 
     def close(self) -> None:
-        for name in ("events/smartrun/open/enable", "events/sched/sched_process_exec/enable"):
-            (self.root / name).write_text("0")
+        for name in self.enabled:
+            (self.root / "events" / name / "enable").write_text("0")
+        for name in self.enabled[1:]:
+            self.define("kprobe_events" if name.endswith("/open") else "uprobe_events", f"-:{name}")
+
+
+class ConfigWrites(threading.Thread):
+    """Report the CONFIG_DB tables that are written, for every redis on the DUT. A multi-ASIC DUT has several."""
+
+    def __init__(self, events: Events) -> None:
+        super().__init__(daemon=True)
+        self.events = events
+        self.connected: set[Path] = set()
+
+    def run(self) -> None:
+        while True:
+            for path in set(Path("/var/run").glob("redis*/redis*.sock")) - self.connected:
+                self.connected.add(path)
+                threading.Thread(target=self.read, args=(path,), daemon=True).start()
+            time.sleep(1)
+
+    def read(self, path: Path) -> None:
+        try:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(path))
+                client.sendall(f"PSUBSCRIBE {CONFIG_CHANNEL}*\r\n".encode())
+                with client.makefile(encoding="utf-8", errors="replace") as stream:
+                    for line in stream:
+                        table = line.removeprefix(CONFIG_CHANNEL).partition("|")[0].strip()
+                        if line.startswith(CONFIG_CHANNEL) and table != "*":
+                            self.events.add(time.monotonic(), "table", "", table)
+        except OSError:
+            pass  # This redis stopped. The next one gets a new connection.
+        self.connected.discard(path)
 
 
 def add_tracer(name: str) -> None:
@@ -311,7 +420,7 @@ class Collector:
     def __init__(self) -> None:
         self.boot = boot_id()
         self.phase: dict = {}
-        self.files = FileEvents()
+        self.files = Events()
         self.probes = Probes()
 
     def record(self, events: list) -> dict:
@@ -482,6 +591,7 @@ def serve() -> None:
     Path(SOCKET).unlink(missing_ok=True)
     collector.files.setup()
     collector.files.start()
+    ConfigWrites(collector.files).start()
     NewContainers().start()
     collector.probes.attach_all()
     collector.begin()
