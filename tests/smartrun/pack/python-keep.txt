@@ -1,6 +1,7 @@
 /etc/
 /opt/
 /usr/bin/
+/usr/lib/python3/dist-packages/sonic_platform/
 /usr/lib/python3/dist-packages/swsscommon/
 /usr/local/bin/
 /usr/local/lib/python3.13/dist-packages/acl_loader/
